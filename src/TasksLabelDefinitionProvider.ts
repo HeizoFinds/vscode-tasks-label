@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as Path from 'path';
 import * as JSONC from 'jsonc-parser';
+import { getLocation, type JSONScanner } from 'jsonc-parser';
 
 interface Task {
 	label: string;
@@ -39,36 +40,29 @@ export class TasksLabelDefinitionProvider implements
 		// run diagnostic for when user open a new jsonc file
 		this.regDisposables.push(
 			vscode.workspace.onDidOpenTextDocument(document => {
-				if (
-					document.languageId === 'jsonc' &&
-					this._isIncludeFile(document.fileName)
-				) {
+				if (this._shouldRefreshIndex(document)) {
 					this._parseTasks();
-					// diagnostic
 					this._checkIfDependsOnAreDefined(document);
 				}
 			})
 		);
 
-		// run diagnostic for any user change, after save
+		// Re-index on save so reference counts stay in sync
 		this.regDisposables.push(
-			vscode.workspace.onDidSaveTextDocument(ev => {
-				const document = ev;
-				if (
-					document.languageId === 'jsonc' &&
-					this._isIncludeFile(document.fileName)
-				) {
+			vscode.workspace.onDidSaveTextDocument(document => {
+				if (this._shouldRefreshIndex(document)) {
 					this._parseTasks();
-					// diagnostic
 					this._checkIfDependsOnAreDefined(document);
 				}
 			})
 		);
 
-		// also rerun if the settings change
 		this.regDisposables.push(
 			vscode.workspace.onDidChangeConfiguration(ev => {
-				if (ev.affectsConfiguration("tasksLabel.diagnostics")) {
+				if (
+					ev.affectsConfiguration("tasksLabel.diagnostics") ||
+					ev.affectsConfiguration("tasksLabel.includeFiles")
+				) {
 					this._parseTasks();
 					this._runDiagnosticsForAllOpenedFiles();
 				}
@@ -96,6 +90,75 @@ export class TasksLabelDefinitionProvider implements
 				this
 			)
 		);
+
+		this.regDisposables.push(
+			vscode.languages.registerReferenceProvider(
+				{ scheme: 'file', language: 'json' },
+				this
+			)
+		);
+	}
+
+	private _shouldRefreshIndex(document: vscode.TextDocument): boolean {
+		const isJson =
+			document.languageId === 'jsonc' ||
+			document.languageId === 'json';
+		return isJson && this._isTrackedConfigFile(document.fileName);
+	}
+
+	private _isTrackedConfigFile(fileName: string): boolean {
+		return (
+			fileName.endsWith('tasks.json') ||
+			fileName.endsWith('launch.json') ||
+			this._isIncludeFile(fileName)
+		);
+	}
+
+	private _isTasksDefinitionFile(fileName: string): boolean {
+		return (
+			fileName.endsWith('tasks.json') ||
+			this._isIncludeFile(fileName)
+		);
+	}
+
+	private _isTaskLabelDefinition(
+		document: vscode.TextDocument,
+		position: vscode.Position
+	): boolean {
+		const offset = document.offsetAt(position);
+		const path = getLocation(document.getText(), offset).path;
+		return path.length > 0 && path[path.length - 1] === 'label';
+	}
+
+	private _addLabelReference(
+		labels: Task[],
+		labelValue: string,
+		fileUri: vscode.Uri,
+		document: vscode.TextDocument,
+		scanner: JSONScanner
+	): void {
+		let labelRef = labels.findIndex(obj => obj.label === labelValue);
+
+		if (labelRef === -1) {
+			labelRef = labels.push({
+				label: labelValue,
+				line: scanner.getTokenOffset()
+			}) - 1;
+		}
+
+		if (labels[labelRef].references === undefined) {
+			labels[labelRef].references = [];
+		}
+
+		labels[labelRef].references!.push({
+			range: new vscode.Range(
+				document.positionAt(scanner.getTokenOffset()),
+				document.positionAt(
+					scanner.getTokenOffset() + scanner.getTokenLength()
+				)
+			),
+			uri: fileUri
+		});
 	}
 
 	provideReferences(
@@ -104,39 +167,19 @@ export class TasksLabelDefinitionProvider implements
 		context: vscode.ReferenceContext,
 		token: vscode.CancellationToken
 	): vscode.ProviderResult<vscode.Location[]> {
-		let _references: vscode.Location[] = [];
-
-		if (
-			document.fileName.endsWith('tasks.json') ||
-            document.fileName.endsWith('launch.json') ||
-            this._isIncludeFile(document.fileName)
-		) {
-			// get the label
-			let wordRange = document.getWordRangeAtPosition(position);
-			let label = document.getText(wordRange);
-
-			while(!(label.startsWith('"') && label.endsWith('"'))) {
-				wordRange = new vscode.Range(
-					(
-						label.startsWith('"') ?
-						wordRange!.start : wordRange!.start.translate(0, -1)
-					),
-					(
-						label.endsWith('"') ?
-						wordRange!.end : wordRange!.end.translate(0, 1)
-					)
-				);
-				label = document.getText(wordRange);
-			}
-
-			label = label.replace(/"/g, '');
-
-			// filter the object ref to get only those with the same label
-			_references =
-			this.references.find(obj => obj.label === label)?.references!;
+		if (!this._isTrackedConfigFile(document.fileName)) {
+			return [];
 		}
 
-		return _references;
+		const quoted = this._getQuotedStringAt(document, position);
+		if (quoted === undefined) {
+			return [];
+		}
+
+		return (
+			this.references.find(obj => obj.label === quoted.value)
+				?.references ?? []
+		);
 	}
 
 	private _onDidChangeCodeLenses = new vscode.EventEmitter<void>();
@@ -149,52 +192,60 @@ export class TasksLabelDefinitionProvider implements
 	): vscode.ProviderResult<vscode.CodeLens[]> {
 		const lens: vscode.CodeLens[] = [];
 
-		if (
-			document.fileName.endsWith('tasks.json') ||
-            document.fileName.endsWith('launch.json') ||
-            this._isIncludeFile(document.fileName)
-		) {
-			for (const ref of this.references) {
-				if (ref.location?.uri.fsPath === document.uri.fsPath) {
-					const rang = new vscode.Range(
-						document.positionAt(ref.line + 1),
-						document.positionAt(
-							ref.line + 1 + ref.label.length
-						)
-					);
+		if (!this._isTasksDefinitionFile(document.fileName)) {
+			return lens;
+		}
 
-					lens.push(
-						{
-							isResolved: true,
-							range: new vscode.Range(
-								document.positionAt(ref.line),
-								document.positionAt(ref.line)
-							),
-							command: {
-								// eslint-disable-next-line max-len
-								title: `${ref.references?.length ?? 0} references`,
-								command: "editor.action.findReferences",
-								arguments: [
-									document.uri,
-									document.positionAt(ref.line + 1)
-								]
-							}
-						}
-					);
-				}
+		for (const ref of this.references) {
+			if (ref.location?.uri.fsPath === document.uri.fsPath) {
+				lens.push({
+					isResolved: true,
+					range: new vscode.Range(
+						document.positionAt(ref.line),
+						document.positionAt(ref.line)
+					),
+					command: {
+						// eslint-disable-next-line max-len
+						title: `${ref.references?.length ?? 0} references`,
+						command: "editor.action.findReferences",
+						arguments: [
+							document.uri,
+							document.positionAt(ref.line + 1)
+						]
+					}
+				});
 			}
 		}
 
 		return lens;
 	}
 
+	private _getQuotedStringAt(
+		document: vscode.TextDocument,
+		position: vscode.Position
+	): { value: string; range: vscode.Range } | undefined {
+		let range = document.getWordRangeAtPosition(position);
+		if (!range) {
+			return undefined;
+		}
+
+		let text = document.getText(range);
+		while (!(text.startsWith('"') && text.endsWith('"'))) {
+			range = new vscode.Range(
+				text.startsWith('"') ?
+					range.start : range.start.translate(0, -1),
+				text.endsWith('"') ?
+					range.end : range.end.translate(0, 1)
+			);
+			text = document.getText(range);
+		}
+
+		return { value: text.slice(1, -1), range };
+	}
+
 	private _runDiagnosticsForAllOpenedFiles (): void {
-		for(const document of vscode.workspace.textDocuments) {
-			if (
-				document.languageId === 'jsonc' &&
-				this._isIncludeFile(document.fileName)
-			) {
-				// diagnostic
+		for (const document of vscode.workspace.textDocuments) {
+			if (this._shouldRefreshIndex(document)) {
 				this._checkIfDependsOnAreDefined(document);
 			}
 		}
@@ -349,59 +400,42 @@ export class TasksLabelDefinitionProvider implements
 						tokenCode === JSONC.SyntaxKind.StringLiteral &&
 						scanner.getTokenValue() === "dependsOn"
 					) {
-						// get the dependsOn value
 						do {
 							tokenCode = scanner.scan();
 
 							if (tokenCode === JSONC.SyntaxKind.StringLiteral) {
-								// get the dependsOn value
-								const dependsOnValue = scanner.getTokenValue();
-
-								// find the label reference
-								let labelRef = labels.findIndex(
-									obj => obj.label === dependsOnValue
+								this._addLabelReference(
+									labels,
+									scanner.getTokenValue(),
+									fileUri,
+									document,
+									scanner
 								);
-
-								// if definitions were not located
-								if (labelRef === -1) {
-									labelRef = labels.push(
-										{
-											label: dependsOnValue,
-											line: scanner.getTokenOffset()
-										}
-									) -1;
-								}
-
-								if (labelRef > 0) {
-									if (
-										labels[
-											labelRef
-										].references === undefined
-									) {
-										labels[labelRef].references = [];
-									}
-
-									labels[labelRef].references!.push(
-										{
-											range: new vscode.Range(
-												document.positionAt(
-													scanner.getTokenOffset()
-												),
-												document.positionAt(
-													scanner.getTokenOffset()
-														+
-													scanner.getTokenLength()
-												)
-											),
-											uri: fileUri
-										}
-									);
-								}
 							}
 						} while (
 							tokenCode !== JSONC.SyntaxKind.CloseBracketToken &&
-								tokenCode !== JSONC.SyntaxKind.EOF
+							tokenCode !== JSONC.SyntaxKind.EOF
 						);
+					} else if (
+						tokenCode === JSONC.SyntaxKind.StringLiteral &&
+						scanner.getTokenValue() === "preLaunchTask"
+					) {
+						tokenCode = scanner.scan();
+
+						while (tokenCode !== JSONC.SyntaxKind.EOF) {
+							if (tokenCode === JSONC.SyntaxKind.StringLiteral) {
+								this._addLabelReference(
+									labels,
+									scanner.getTokenValue(),
+									fileUri,
+									document,
+									scanner
+								);
+								break;
+							}
+
+							tokenCode = scanner.scan();
+						}
 					}
 				}
 			}
@@ -493,91 +527,73 @@ export class TasksLabelDefinitionProvider implements
 		token: vscode.CancellationToken
 	): vscode.ProviderResult<vscode.LocationLink[] | vscode.Definition>
 	{
-		if (
-			document.fileName.endsWith('tasks.json') ||
-            document.fileName.endsWith('launch.json') ||
-            this._isIncludeFile(document.fileName)
-		) {
-			// read the file
-			let text = document.getText();
-			let path = document.uri.fsPath;
+		if (!this._isTrackedConfigFile(document.fileName)) {
+			return undefined;
+		}
 
-			// we have to get the string inside the quotes
-			let range = document.getWordRangeAtPosition(position);
-			let word = document.getText(range);
+		if (this._isTaskLabelDefinition(document, position)) {
+			return undefined;
+		}
 
-			while(!(word.startsWith('"') && word.endsWith('"'))) {
-				range = new vscode.Range(
-					(
-						word.startsWith('"') ?
-                            range!.start : range!.start.translate(0, -1)
-					),
-					(
-						word.endsWith('"') ?
-                            range!.end : range!.end.translate(0, 1)
-					)
-				);
-				word = document.getText(range);
-			}
+		const quoted = this._getQuotedStringAt(document, position);
+		if (quoted === undefined) {
+			return undefined;
+		}
 
-			word = word.replace(/"/g, '');
+		const files: { path: string; content: string }[] = [];
+		const baseIncludeFiles = vscode.workspace.getConfiguration(
+			"tasksLabel").get("includeFiles"
+		) as string[] ?? [];
+		const includeFiles = [".vscode/tasks.json", ...baseIncludeFiles];
 
-			// pass trough the files
-			const files: { path: string, content: string }[] = [];
-			const baseIncludeFiles = vscode.workspace.getConfiguration(
-				"tasksLabel").get("includeFiles"
-			) as string[] ?? [];
-			const includeFiles = [".vscode/tasks.json", ...baseIncludeFiles];
+		for (const folder of vscode.workspace.workspaceFolders ?? []) {
+			const rootPath = folder.uri.fsPath;
+			const config = vscode.workspace.getConfiguration(
+				"tasksLabel", folder.uri
+			);
+			const folderIncludeFiles = config.get(
+				"includeFiles"
+			) as string[] ?? includeFiles;
 
-			for (const folder of vscode.workspace.workspaceFolders ?? []) {
-				const rootPath = folder.uri.fsPath;
-				const config = vscode.workspace.getConfiguration(
-					"tasksLabel", folder.uri
-				);
-				const folderIncludeFiles = config.get(
-					"includeFiles"
-				) as string[] ?? includeFiles;
+			const resolvedFiles = [
+				".vscode/tasks.json",
+				...folderIncludeFiles
+			]
+				.map(rel => Path.join(rootPath, rel));
 
-				const resolvedFiles = [
-					".vscode/tasks.json",
-					...folderIncludeFiles
-				]
-					.map(rel => Path.join(rootPath, rel));
-
-				for (const file of resolvedFiles) {
-					try {
-						const content = fs.readFileSync(file, 'utf8');
-						files.push({ path: file, content });
-					} catch (ex: unknown) {
-						console.log(`Error reading ${file}`, ex);
-					}
+			for (const file of resolvedFiles) {
+				try {
+					const content = fs.readFileSync(file, 'utf8');
+					files.push({ path: file, content });
+				} catch (ex: unknown) {
+					console.log(`Error reading ${file}`, ex);
 				}
 			}
+		}
 
-			// for each file content
-			for (const fileContent of files) {
-				const lines = fileContent.content.split(/\r?\n/g);
-				const lPath = fileContent.path;
+		// for each file content
+		for (const fileContent of files) {
+			const lines = fileContent.content.split(/\r?\n/g);
+			const lPath = fileContent.path;
 
-				for (let index = 0; index < lines.length; index++) {
-					const line = lines[index];
-					const match = line.match(/"label":\s*"(.*)"/);
-					if (match) {
-						const task: Task = {
-							label: match[1],
-							line: index
-						};
+			for (let index = 0; index < lines.length; index++) {
+				const line = lines[index];
+				const match = line.match(/"label":\s*"(.*)"/);
+				if (match) {
+					const task: Task = {
+						label: match[1],
+						line: index
+					};
 
-						if (task.label === word) {
-							return [{
-								targetUri: vscode.Uri.file(lPath),
-								targetRange: new vscode.Range(
-									task.line, 0,
-									task.line, 0
-								),
-								originSelectionRange: range
-							}];
-						}
+					if (task.label === quoted.value) {
+						return [{
+							targetUri: vscode.Uri.file(lPath),
+							targetRange: new vscode.Range(
+								task.line, 0,
+								task.line, 0
+							),
+							originSelectionRange: quoted.range
+						}];
 					}
 				}
 			}
