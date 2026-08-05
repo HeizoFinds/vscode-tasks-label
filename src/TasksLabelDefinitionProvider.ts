@@ -224,23 +224,32 @@ export class TasksLabelDefinitionProvider implements
 		document: vscode.TextDocument,
 		position: vscode.Position
 	): { value: string; range: vscode.Range } | undefined {
-		let range = document.getWordRangeAtPosition(position);
-		if (!range) {
-			return undefined;
+		const text = document.getText();
+		const offset = document.offsetAt(position);
+		const scanner = JSONC.createScanner(text);
+
+		for (
+			let tokenCode = scanner.scan();
+			tokenCode !== JSONC.SyntaxKind.EOF;
+			tokenCode = scanner.scan()
+		) {
+			const start = scanner.getTokenOffset();
+			const end = start + scanner.getTokenLength();
+
+			if (offset >= start && offset < end) {
+				if (tokenCode !== JSONC.SyntaxKind.StringLiteral) {
+					return undefined;
+				}
+
+				const range = new vscode.Range(
+					document.positionAt(start),
+					document.positionAt(end)
+				);
+				return { value: scanner.getTokenValue(), range };
+			}
 		}
 
-		let text = document.getText(range);
-		while (!(text.startsWith('"') && text.endsWith('"'))) {
-			range = new vscode.Range(
-				text.startsWith('"') ?
-					range.start : range.start.translate(0, -1),
-				text.endsWith('"') ?
-					range.end : range.end.translate(0, 1)
-			);
-			text = document.getText(range);
-		}
-
-		return { value: text.slice(1, -1), range };
+		return undefined;
 	}
 
 	private _runDiagnosticsForAllOpenedFiles (): void {
@@ -422,19 +431,24 @@ export class TasksLabelDefinitionProvider implements
 					) {
 						tokenCode = scanner.scan();
 
-						while (tokenCode !== JSONC.SyntaxKind.EOF) {
-							if (tokenCode === JSONC.SyntaxKind.StringLiteral) {
-								this._addLabelReference(
-									labels,
-									scanner.getTokenValue(),
-									fileUri,
-									document,
-									scanner
-								);
-								break;
-							}
-
+						// Advance to the value token for preLaunchTask
+						while (
+							tokenCode !== JSONC.SyntaxKind.EOF &&
+							tokenCode !== JSONC.SyntaxKind.StringLiteral &&
+							tokenCode !== JSONC.SyntaxKind.CommaToken &&
+							tokenCode !== JSONC.SyntaxKind.CloseBraceToken
+						) {
 							tokenCode = scanner.scan();
+						}
+
+						if (tokenCode === JSONC.SyntaxKind.StringLiteral) {
+							this._addLabelReference(
+								labels,
+								scanner.getTokenValue(),
+								fileUri,
+								document,
+								scanner
+							);
 						}
 					}
 				}
