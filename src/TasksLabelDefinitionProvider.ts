@@ -176,10 +176,14 @@ export class TasksLabelDefinitionProvider implements
 			return [];
 		}
 
-		return (
-			this.references.find(obj => obj.label === quoted.value)
-				?.references ?? []
-		);
+		const task = this.references.find(obj => obj.label === quoted.value);
+		const references = [...(task?.references ?? [])];
+
+		if (context.includeDeclaration && task?.location !== undefined) {
+			references.push(task.location);
+		}
+
+		return references;
 	}
 
 	private _onDidChangeCodeLenses = new vscode.EventEmitter<void>();
