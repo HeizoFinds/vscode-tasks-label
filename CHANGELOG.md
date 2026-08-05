@@ -1,5 +1,14 @@
 # Change Log
 
+## [Unreleased]
+
+### Fixed
+
+- Reference counts now include `preLaunchTask` usages in `launch.json`.
+- Reference counts no longer skip the first indexed task label.
+- Go to definition is disabled on task `label` definitions (the symbol site).
+- Reference code lens and index refresh when `tasks.json` or `launch.json` is saved.
+
 ## [0.1.0] - 2023-11-07
 
 - Fix issue that was showing codelens on the wrong places;
